@@ -33,7 +33,7 @@ function emptyState(): FilmState {
 
 const ASPECT_RATIOS = new Set(["landscape", "square", "portrait"]);
 
-const cache = new Map<string, FilmState>();
+const cache = new Map<string, Promise<FilmState>>();
 const writeQueues = new Map<string, Promise<unknown>>();
 
 async function readStateFile(film: string): Promise<FilmState> {
@@ -85,7 +85,7 @@ async function persist(film: string, state: FilmState): Promise<void> {
 async function getState(film: string): Promise<FilmState> {
   let state = cache.get(film);
   if (!state) {
-    state = await readStateFile(film);
+    state = readStateFile(film);
     cache.set(film, state);
   }
   return state;

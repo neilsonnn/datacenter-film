@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import type { AspectRatio, GenerationParams, ShotState, TimelineClip } from "@server/types";
+import { useEffect, useState } from "react";
+import type { AspectRatio, GenerationStatus, ShotState, TimelineClip } from "@server/types";
 import { Carousel } from "./Carousel";
 import { hoverableMedia } from "../lightbox";
 import { buildShotNav, registerShot } from "../shotRegistry";
@@ -15,14 +15,18 @@ const MEDIA_DIMENSIONS: Record<AspectRatio, { width: number; height: number }> =
 };
 const PROMPT_COL_WIDTH = 260;
 
-function randomSeed(): number {
-  return Math.floor(Math.random() * 1_000_000);
-}
+const TAKE_STATUS: Record<GenerationStatus, string> = {
+  queued: "Queued",
+  in_progress: "Rendering",
+  completed: "Ready",
+  error: "Failed",
+};
 
 export function ShotCard({
   film,
   shot,
-  genParams,
+  modelCount,
+  modelNames,
   timeline,
   aspectRatio,
   onUpdateShot,
@@ -35,11 +39,12 @@ export function ShotCard({
 }: {
   film: string;
   shot: ShotState;
-  genParams: GenerationParams;
+  modelCount: number;
+  modelNames: ReadonlyMap<string, string>;
   timeline: TimelineClip[];
   aspectRatio: AspectRatio;
   onUpdateShot: (filename: string, patch: { customText?: string }) => void;
-  onGenerate: (filename: string, params: GenerationParams) => Promise<void>;
+  onGenerate: (filename: string, takesPerModel: 1 | 4, customText: string) => Promise<string>;
   onDeleteGeneration: (filename: string, generationId: string) => void;
   onTrimGeneration: (filename: string, generationId: string, inSec: number, outSec: number) => void;
   onAddToTimeline: (shotFilename: string, generationId: string) => void;
@@ -47,64 +52,49 @@ export function ShotCard({
   onReveal: (filename: string) => void;
 }) {
   const [customText, setCustomText] = useState(shot.customText);
-  const [submitting, setSubmitting] = useState(false);
-  const [rolling, setRolling] = useState(false);
-  const [index, setIndex] = useState(Math.max(0, shot.generations.length - 1));
+  const [submitting, setSubmitting] = useState<1 | 4 | null>(null);
+  const [submitError, setSubmitError] = useState<string>();
+  const [selectedId, setSelectedId] = useState(shot.generations.at(-1)?.id);
   const [showJson, setShowJson] = useState(false);
-  const prevStatusesRef = useRef<Map<string, string>>(new Map());
 
   useEffect(() => {
-    const prevStatuses = prevStatusesRef.current;
-    let justCompletedIndex: number | null = null;
-    shot.generations.forEach((g, i) => {
-      const prevStatus = prevStatuses.get(g.id);
-      if (prevStatus && prevStatus !== "completed" && g.status === "completed") {
-        justCompletedIndex = i;
-      }
+    registerShot({
+      film,
+      filename: shot.filename,
+      generations: shot.generations,
+      setIndex: (i) => setSelectedId(shot.generations[i]?.id),
     });
-    prevStatusesRef.current = new Map(shot.generations.map((g) => [g.id, g.status]));
-
-    if (justCompletedIndex !== null) {
-      // A generation we were watching just finished rendering — jump to it.
-      setIndex(justCompletedIndex);
-    } else {
-      // Otherwise only clamp downward (e.g. after a delete) — never jump forward just
-      // because the array grew (a fresh Roll 4/Submit queued item shouldn't yank focus).
-      setIndex((i) => Math.min(i, Math.max(0, shot.generations.length - 1)));
-    }
-  }, [shot.generations]);
-
-  useEffect(() => {
-    registerShot({ film, filename: shot.filename, generations: shot.generations, setIndex });
   }, [film, shot.filename, shot.generations]);
 
   const { width: MEDIA_WIDTH, height: MEDIA_HEIGHT } = MEDIA_DIMENSIONS[aspectRatio];
 
-  const hasGenerations = shot.generations.length > 0;
-  const gen = hasGenerations ? shot.generations[Math.max(0, Math.min(index, shot.generations.length - 1))] : null;
+  const selectedIndex = shot.generations.findIndex((g) => g.id === selectedId);
+  const index = selectedIndex < 0 ? shot.generations.length - 1 : selectedIndex;
+  const gen = shot.generations[index] ?? null;
+  const canGenerate = modelCount > 0 && submitting === null;
+  const takesByRequest = new Map<string, { id: string; label: string }[]>();
+  shot.generations.forEach((take, i) => {
+    const batch = take.batchId ?? "";
+    const takes = takesByRequest.get(batch) ?? [];
+    const model = take.model ? modelNames.get(take.model) ?? take.model : "MiniMax H3 Max";
+    takes.push({ id: take.id, label: `${i + 1}. ${model} · ${TAKE_STATUS[take.status]}` });
+    takesByRequest.set(batch, takes);
+  });
   const isUnwatched = useSeenGenerationsStore((s) =>
     gen != null && gen.status === "completed" ? !s.seen[gen.id] : false,
   );
   const timelineClip = gen ? timeline.find((c) => c.shotFilename === shot.filename && c.generationId === gen.id) : undefined;
   const isOnTimeline = timelineClip != null;
 
-  async function handleSubmit() {
-    setSubmitting(true);
+  async function handleSubmit(takesPerModel: 1 | 4) {
+    setSubmitting(takesPerModel);
+    setSubmitError(undefined);
     try {
-      await onGenerate(shot.filename, genParams);
+      setSelectedId(await onGenerate(shot.filename, takesPerModel, customText));
+    } catch (error) {
+      setSubmitError(error instanceof Error ? error.message : String(error));
     } finally {
-      setSubmitting(false);
-    }
-  }
-
-  async function handleRoll4() {
-    setRolling(true);
-    try {
-      await Promise.all(
-        Array.from({ length: 4 }, () => onGenerate(shot.filename, { ...genParams, seed: randomSeed() })),
-      );
-    } finally {
-      setRolling(false);
+      setSubmitting(null);
     }
   }
 
@@ -185,19 +175,41 @@ export function ShotCard({
 
           <div>
             <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.5rem" }}>
-              <button onClick={handleSubmit} disabled={submitting || rolling}>
-                {submitting ? "genning..." : "Gen 1"}
+              <button onClick={() => handleSubmit(1)} disabled={!canGenerate} title="Generate one take per selected model">
+                {submitting === 1 ? "Submitting…" : `Gen ${modelCount || 1}`}
               </button>
-              <button onClick={handleRoll4} disabled={submitting || rolling}>
-                {rolling ? "genning..." : "Gen 4"}
+              <button onClick={() => handleSubmit(4)} disabled={!canGenerate} title="Generate four takes per selected model">
+                {submitting === 4 ? "Submitting…" : `Gen ${4 * (modelCount || 1)}`}
               </button>
-              <button disabled={!hasGenerations || index <= 0} onClick={() => setIndex((i) => i - 1)}>
+            </div>
+            {submitError && <p role="alert" style={{ color: "#a00" }}>{submitError}</p>}
+
+            <div style={{ display: "flex", alignItems: "center", gap: "0.35rem", marginBottom: "0.5rem" }}>
+              <button
+                aria-label="Previous take"
+                disabled={index <= 0}
+                onClick={() => setSelectedId(shot.generations[index - 1]?.id)}
+              >
                 &larr;
               </button>
-              <span>{hasGenerations ? `${index + 1} / ${shot.generations.length}` : "0 / 0"}</span>
+              <select
+                aria-label={`Take for ${shot.filename}`}
+                value={gen?.id ?? ""}
+                disabled={!gen}
+                onChange={(e) => setSelectedId(e.target.value)}
+                style={{ flex: 1, minWidth: 0 }}
+              >
+                {!gen && <option value="">No takes yet</option>}
+                {Array.from(takesByRequest, ([batch, takes], i) => (
+                  <optgroup key={batch} label={batch ? `Request ${i + 1}` : "Earlier takes"}>
+                    {takes.map((take) => <option key={take.id} value={take.id}>{take.label}</option>)}
+                  </optgroup>
+                ))}
+              </select>
               <button
-                disabled={!hasGenerations || index >= shot.generations.length - 1}
-                onClick={() => setIndex((i) => i + 1)}
+                aria-label="Next take"
+                disabled={index >= shot.generations.length - 1}
+                onClick={() => setSelectedId(shot.generations[index + 1]?.id)}
               >
                 &rarr;
               </button>
@@ -206,7 +218,7 @@ export function ShotCard({
             <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
               <button
                 onClick={handleToggleTimeline}
-                disabled={!gen}
+                disabled={!isOnTimeline && (gen?.status !== "completed" || !gen.videoFilename)}
                 title={isOnTimeline ? "remove from timeline" : "add to timeline"}
                 style={{
                   borderColor: isOnTimeline ? "#0a0" : undefined,
@@ -214,7 +226,7 @@ export function ShotCard({
                   color: isOnTimeline ? "#070" : undefined,
                 }}
               >
-                Add Shot
+                {isOnTimeline ? "Remove from timeline" : "Add to timeline"}
               </button>
               <button disabled={!gen} onClick={() => setShowJson((v) => !v)} title="view output JSON">
                 {"{}"}
@@ -269,6 +281,7 @@ export function ShotCard({
           />
 
           <Carousel
+            key={gen?.id}
             film={film}
             generation={gen}
             width={MEDIA_WIDTH}

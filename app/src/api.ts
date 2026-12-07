@@ -6,6 +6,8 @@ import type {
   ImageRef,
   LevelAction,
   LevelStateResponse,
+  ShotGenerationRequest,
+  VideoModelInfo,
 } from "@server/types";
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -13,11 +15,16 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: { "Content-Type": "application/json", ...init?.headers },
   });
-  if (!res.ok) throw new Error(`${init?.method ?? "GET"} ${url} failed: ${res.status}`);
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(typeof body?.error === "string" ? body.error : `${init?.method ?? "GET"} ${url} failed: ${res.status}`);
+  }
   return res.json();
 }
 
 export const api = {
+  getVideoModels: () => req<{ defaultModel: string; models: VideoModelInfo[] }>("/api/video-models"),
+
   listFilms: () => req<{ films: string[] }>("/api/films"),
 
   createFilm: (name: string) =>
@@ -66,10 +73,10 @@ export const api = {
       method: "POST",
     }),
 
-  generate: (film: string, filename: string, params: GenerationParams) =>
-    req<Generation>(`/api/films/${film}/shots/${encodeURIComponent(filename)}/generate`, {
+  generate: (film: string, filename: string, request: ShotGenerationRequest) =>
+    req<{ generations: Generation[] }>(`/api/films/${film}/shots/${encodeURIComponent(filename)}/generate`, {
       method: "POST",
-      body: JSON.stringify(params),
+      body: JSON.stringify(request),
     }),
 
   deleteGeneration: (film: string, filename: string, generationId: string) =>

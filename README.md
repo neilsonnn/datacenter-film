@@ -7,6 +7,8 @@ Films from the infiniband
 
 ## Setup
 
+Set `FAL_KEY` in `app/.env` using `app/.env.example` as a reference.
+
 ```
 cd app
 bun install
@@ -17,7 +19,8 @@ bun run dev
 
 - Drop images into a folder under `films/` 
 - Describe the shot, audio, actions, etc. 
-- Click Gen 1 or Gen 4 to submit
+- Select the video models and their settings in the sidebar. The first Generate button queues one take per selected model. The second queues four per model. Each take is a separate Fal request.
+- Choose a take by model and status in the shot’s dropdown. Preview it, trim it, and click **Add to timeline** when you have the take you want.
 
 ## Editing
 

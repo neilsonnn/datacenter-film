@@ -10,12 +10,36 @@ export type GenerationStatus = "queued" | "in_progress" | "completed" | "error";
 
 export interface GenerationParams {
   duration: number;
-  resolution: "480P" | "768P";
+  resolution: string;
   seed?: number;
+}
+
+export interface VideoModelInfo {
+  id: string;
+  name: string;
+  minDuration: number;
+  maxDuration: number;
+  wholeSeconds: boolean;
+  resolutions: string[];
+  supportsSeed: boolean;
+  defaults: GenerationParams;
+}
+
+export interface ModelGenerationRequest {
+  model: string;
+  params: GenerationParams;
+}
+
+export interface ShotGenerationRequest {
+  models: ModelGenerationRequest[];
+  takesPerModel: 1 | 4;
+  customText: string;
 }
 
 export interface Generation {
   id: string;
+  model?: string;
+  batchId?: string;
   status: GenerationStatus;
   requestId?: string;
   videoFilename?: string;

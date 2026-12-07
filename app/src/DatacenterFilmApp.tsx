@@ -1,7 +1,7 @@
 import { useEffect, useState, type CSSProperties } from "react";
-import type { FilmStateResponse, GenerationParams } from "@server/types";
+import type { FilmStateResponse, VideoModelInfo } from "@server/types";
 import { api } from "./api";
-import { GenerationSettings } from "./components/GenerationSettings";
+import { GenerationSettings, type VideoModelSettings } from "./components/GenerationSettings";
 import { PromptEditor } from "./components/PromptEditor";
 import { ShotCard } from "./components/ShotCard";
 import { ShotNav } from "./components/ShotNav";
@@ -25,12 +25,33 @@ export function DatacenterFilmApp() {
   const selectedFilm = useSelectedFilmStore((s) => s.film);
   const setSelectedFilm = useSelectedFilmStore((s) => s.setFilm);
   const [state, setState] = useState<FilmStateResponse | null>(null);
-  const [genParams, setGenParams] = useState<GenerationParams>({ duration: 6, resolution: "768P" });
+  const [models, setModels] = useState<VideoModelInfo[]>([]);
+  const [modelSettings, setModelSettings] = useState<Record<string, VideoModelSettings>>({});
+  const [modelError, setModelError] = useState<string>();
+  const selectedModels = models.flatMap(({ id }) => {
+    const entry = modelSettings[id];
+    return entry?.selected ? [{ model: id, params: entry.params }] : [];
+  });
+  const modelNames = new Map(models.map(({ id, name }) => [id, name]));
   const sortedShots = state
     ? Object.values(state.shots)
         .filter((s) => !s.deletedAt)
         .sort((a, b) => a.filename.localeCompare(b.filename))
     : [];
+
+  useEffect(() => {
+    let cancelled = false;
+    api.getVideoModels().then(({ defaultModel, models }) => {
+      if (cancelled) return;
+      setModels(models);
+      setModelSettings(Object.fromEntries(models.map(({ id, defaults }) => [
+        id, { selected: id === defaultModel, params: defaults },
+      ])));
+    }).catch((error: Error) => {
+      if (!cancelled) setModelError(error.message);
+    });
+    return () => { cancelled = true; };
+  }, []);
 
   useEffect(() => {
     setShotOrder(sortedShots.map((s) => s.filename));
@@ -49,6 +70,7 @@ export function DatacenterFilmApp() {
   }, []);
 
   useEffect(() => {
+    setState(null);
     if (!selectedFilm) return;
     let cancelled = false;
     const tick = () => api.getState(selectedFilm).then((s) => !cancelled && setState(s));
@@ -96,7 +118,13 @@ export function DatacenterFilmApp() {
           >
             <section style={sectionStyle}>
               <h2>Video request settings</h2>
-              <GenerationSettings params={genParams} onChange={setGenParams} />
+              {modelError && <p role="alert">{modelError}</p>}
+              <GenerationSettings
+                models={models}
+                settings={modelSettings}
+                onChange={(id, entry) => setModelSettings((current) => ({ ...current, [id]: entry }))}
+              />
+              {models.length > 0 && selectedModels.length === 0 && <p>Select a video model to generate takes.</p>}
             </section>
 
             <section style={sectionStyle}>
@@ -120,16 +148,29 @@ export function DatacenterFilmApp() {
             )}
             {sortedShots.map((shot) => (
               <ShotCard
-                key={shot.filename}
+                key={`${selectedFilm}/${shot.filename}`}
                 film={selectedFilm}
                 shot={shot}
-                genParams={genParams}
+                modelCount={selectedModels.length}
+                modelNames={modelNames}
                 timeline={state.timeline}
                 aspectRatio={state.aspectRatio}
                 onUpdateShot={(filename, patch) => api.updateShot(selectedFilm, filename, patch).then(setState)}
-                onGenerate={async (filename, params: GenerationParams) => {
-                  await api.generate(selectedFilm, filename, params);
-                  setState(await api.getState(selectedFilm));
+                onGenerate={async (filename, takesPerModel, customText) => {
+                  const { generations } = await api.generate(selectedFilm, filename, { models: selectedModels, takesPerModel, customText });
+                  setState((current) => {
+                    if (useSelectedFilmStore.getState().film !== selectedFilm || !current?.shots[filename]) return current;
+                    const shot = current.shots[filename];
+                    const existing = new Set(shot.generations.map(({ id }) => id));
+                    return {
+                      ...current,
+                      shots: {
+                        ...current.shots,
+                        [filename]: { ...shot, generations: [...shot.generations, ...generations.filter(({ id }) => !existing.has(id))] },
+                      },
+                    };
+                  });
+                  return generations[0].id;
                 }}
                 onDeleteGeneration={(filename, generationId) =>
                   api.deleteGeneration(selectedFilm, filename, generationId).then(setState)

@@ -1,74 +1,90 @@
+import { useId } from "react";
 import type { GenerationParams, VideoModelInfo } from "@server/types";
+import { matchVideoResolution, supportsVideoDuration } from "@server/videoSettings";
 
-export interface VideoModelSettings {
-  selected: boolean;
-  params: GenerationParams;
+function resolutionHeight(resolution: string): number {
+  return Number.parseInt(resolution, 10) * (resolution.endsWith("k") ? 1000 : 1);
 }
 
 export function GenerationSettings({
   models,
-  settings,
-  onChange,
+  params,
+  selectedIds,
+  onParamsChange,
+  onModelToggle,
 }: {
   models: VideoModelInfo[];
-  settings: Record<string, VideoModelSettings>;
-  onChange: (id: string, settings: VideoModelSettings) => void;
+  params: GenerationParams;
+  selectedIds: ReadonlySet<string>;
+  onParamsChange: (params: GenerationParams) => void;
+  onModelToggle: (id: string, selected: boolean) => void;
 }) {
+  const warningId = useId();
+  const resolutions = [...new Set(models.flatMap((model) => model.resolutions.map((option) => option.toLowerCase())))];
+  resolutions.sort((a, b) => resolutionHeight(a) - resolutionHeight(b));
+  if (models.length === 0) return null;
+
   return (
     <div style={{ display: "grid", gap: "0.75rem" }}>
-      {models.map((model) => {
-        const entry = settings[model.id];
-        if (!entry) return null;
-        const { selected, params } = entry;
-        const updateParams = (patch: Partial<GenerationParams>) =>
-          onChange(model.id, { ...entry, params: { ...params, ...patch } });
+      <fieldset aria-label="Shared settings" style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem" }}>
+        <label>
+          Seconds{" "}
+          <input
+            type="number"
+            step="any"
+            value={Number.isFinite(params.duration) ? params.duration : ""}
+            onChange={(e) => onParamsChange({ ...params, duration: e.target.valueAsNumber })}
+            style={{ width: 52 }}
+          />
+        </label>
+        <label>
+          Resolution{" "}
+          <select value={params.resolution} onChange={(e) => onParamsChange({ ...params, resolution: e.target.value })}>
+            {resolutions.map((resolution) => <option key={resolution}>{resolution}</option>)}
+          </select>
+        </label>
+        {models.some((model) => model.supportsSeed) && (
+          <label>
+            Seed (where supported){" "}
+            <input
+              type="number"
+              value={params.seed ?? ""}
+              onChange={(e) => onParamsChange({ ...params, seed: e.target.value === "" ? undefined : e.target.valueAsNumber })}
+              style={{ width: 74 }}
+            />
+          </label>
+        )}
+      </fieldset>
 
-        return (
-          <div key={model.id}>
-            <label style={{ display: "flex", alignItems: "center", gap: "0.4rem" }}>
-              <input
-                type="checkbox"
-                checked={selected}
-                onChange={(e) => onChange(model.id, { ...entry, selected: e.target.checked })}
-              />
-              {model.name}
-            </label>
-            {selected && (
-              <fieldset aria-label={`${model.name} settings`} style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", padding: "0.35rem 0 0 1.25rem" }}>
-                <label>
-                  Seconds{" "}
-                  <input
-                    type="number"
-                    min={model.minDuration}
-                    max={model.maxDuration}
-                    step={model.wholeSeconds ? 1 : "any"}
-                    value={Number.isFinite(params.duration) ? params.duration : ""}
-                    onChange={(e) => updateParams({ duration: e.target.valueAsNumber })}
-                    style={{ width: 52 }}
-                  />
-                </label>
-                <label>
-                  Resolution{" "}
-                  <select value={params.resolution} onChange={(e) => updateParams({ resolution: e.target.value })}>
-                    {model.resolutions.map((resolution) => <option key={resolution}>{resolution}</option>)}
-                  </select>
-                </label>
-                {model.supportsSeed && (
-                  <label>
-                    Seed{" "}
-                    <input
-                      type="number"
-                      value={params.seed ?? ""}
-                      onChange={(e) => updateParams({ seed: e.target.value === "" ? undefined : e.target.valueAsNumber })}
-                      style={{ width: 74 }}
-                    />
-                  </label>
-                )}
-              </fieldset>
-            )}
-          </div>
-        );
-      })}
+      <fieldset style={{ display: "grid", gap: "0.4rem", borderTop: "1px solid #ddd", paddingTop: "0.35rem" }}>
+        <legend>Models</legend>
+        {models.map((model, i) => {
+          const supportsDuration = supportsVideoDuration(model, params.duration);
+          const supportsResolution = Boolean(matchVideoResolution(model, params.resolution));
+          const disabled = !supportsDuration || !supportsResolution;
+          const id = `${warningId}-${i}`;
+          return (
+            <div key={model.id}>
+              <label style={{ display: "flex", alignItems: "center", gap: "0.4rem", color: disabled ? "#666" : undefined }}>
+                <input
+                  type="checkbox"
+                  checked={selectedIds.has(model.id) && !disabled}
+                  disabled={disabled}
+                  aria-describedby={disabled ? id : undefined}
+                  onChange={(e) => onModelToggle(model.id, e.target.checked)}
+                />
+                {model.name}
+              </label>
+              {disabled && (
+                <p id={id} style={{ marginLeft: "1.25rem", color: "#8a4210", fontSize: "0.875rem" }}>
+                  {!supportsDuration && `Requires ${model.wholeSeconds ? "whole seconds" : "a duration"} from ${model.minDuration} to ${model.maxDuration}. `}
+                  {!supportsResolution && `Supported resolutions are ${model.resolutions.map((option) => option.toLowerCase()).join(", ")}.`}
+                </p>
+              )}
+            </div>
+          );
+        })}
+      </fieldset>
     </div>
   );
 }

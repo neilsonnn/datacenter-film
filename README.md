@@ -19,7 +19,7 @@ bun run dev
 
 - Drop images into a folder under `films/` 
 - Describe the shot, audio, actions, etc. 
-- Select the video models and their settings in the sidebar. The first Generate button queues one take per selected model. The second queues four per model. Each take is a separate Fal request.
+- Set the shared duration and resolution above the model toggles in the sidebar. Models that cannot use those settings are disabled. The first Generate button queues one take per selected model. The second queues four per model. Each take is a separate Fal request.
 - Choose a take by model and status in the shot’s dropdown. Preview it, trim it, and click **Add to timeline** when you have the take you want.
 
 ## Editing

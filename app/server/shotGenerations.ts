@@ -5,6 +5,7 @@ import { downloadVideo, uploadImage } from "./fal";
 import { getFilmDir, mutateFilmState } from "./state";
 import type { Generation, ModelGenerationRequest, ShotGenerationRequest } from "./types";
 import { defaultVideoModel, getVideoModel } from "./videoModels";
+import { supportsVideoDuration } from "./videoSettings";
 
 type NewGeneration = Generation & { model: string; batchId: string };
 
@@ -14,6 +15,7 @@ export function batchRequestError(body: Partial<ShotGenerationRequest>): string 
   if (body.customText !== undefined && typeof body.customText !== "string") return "Invalid shot prompt";
 
   const seen = new Set<string>();
+  const shared = body.models[0]?.params;
   for (const request of body.models) {
     const model = getVideoModel(request?.model);
     if (!model) return "Unknown video model";
@@ -22,12 +24,14 @@ export function batchRequestError(body: Partial<ShotGenerationRequest>): string 
     seen.add(id);
 
     const { duration, resolution, seed } = request.params ?? {};
-    if (!Number.isFinite(duration) || duration < minDuration || duration > maxDuration ||
-      (wholeSeconds && !Number.isInteger(duration))) {
+    if (!supportsVideoDuration(model.info, duration)) {
       return `${name} requires ${wholeSeconds ? "whole seconds from" : "a duration between"} ${minDuration} and ${maxDuration}`;
     }
     if (!resolutions.includes(resolution)) return `Unsupported resolution for ${name}`;
     if (seed !== undefined && (!supportsSeed || !Number.isSafeInteger(seed))) return `Invalid seed for ${name}`;
+    if (duration !== shared.duration || resolution.toLowerCase() !== shared.resolution.toLowerCase()) {
+      return "All models in a request must use the same duration and resolution";
+    }
   }
 }
 

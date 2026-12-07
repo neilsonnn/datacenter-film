@@ -1,7 +1,8 @@
 import { useEffect, useState, type CSSProperties } from "react";
-import type { FilmStateResponse, VideoModelInfo } from "@server/types";
+import type { FilmStateResponse, GenerationParams, VideoModelInfo } from "@server/types";
+import { matchVideoResolution, supportsVideoDuration } from "@server/videoSettings";
 import { api } from "./api";
-import { GenerationSettings, type VideoModelSettings } from "./components/GenerationSettings";
+import { GenerationSettings } from "./components/GenerationSettings";
 import { PromptEditor } from "./components/PromptEditor";
 import { ShotCard } from "./components/ShotCard";
 import { ShotNav } from "./components/ShotNav";
@@ -26,12 +27,15 @@ export function DatacenterFilmApp() {
   const setSelectedFilm = useSelectedFilmStore((s) => s.setFilm);
   const [state, setState] = useState<FilmStateResponse | null>(null);
   const [models, setModels] = useState<VideoModelInfo[]>([]);
-  const [modelSettings, setModelSettings] = useState<Record<string, VideoModelSettings>>({});
+  const [params, setParams] = useState<GenerationParams>({ duration: 6, resolution: "480p" });
+  const [selectedModelIds, setSelectedModelIds] = useState<ReadonlySet<string>>(new Set());
   const [modelError, setModelError] = useState<string>();
-  const selectedModels = models.flatMap(({ id }) => {
-    const entry = modelSettings[id];
-    return entry?.selected ? [{ model: id, params: entry.params }] : [];
+  const compatibleModels = models.flatMap((model) => {
+    const resolution = matchVideoResolution(model, params.resolution);
+    if (!resolution || !supportsVideoDuration(model, params.duration)) return [];
+    return [{ model: model.id, params: { duration: params.duration, resolution, seed: model.supportsSeed ? params.seed : undefined } }];
   });
+  const selectedModels = compatibleModels.filter(({ model }) => selectedModelIds.has(model));
   const modelNames = new Map(models.map(({ id, name }) => [id, name]));
   const sortedShots = state
     ? Object.values(state.shots)
@@ -44,9 +48,15 @@ export function DatacenterFilmApp() {
     api.getVideoModels().then(({ defaultModel, models }) => {
       if (cancelled) return;
       setModels(models);
-      setModelSettings(Object.fromEntries(models.map(({ id, defaults }) => [
-        id, { selected: id === defaultModel, params: defaults },
-      ])));
+      setSelectedModelIds(new Set([defaultModel]));
+      const preferred = models.find(({ id }) => id === defaultModel);
+      if (preferred) {
+        const duration = preferred.defaults.duration;
+        const common = preferred.resolutions.find((option) => models.every((model) =>
+          supportsVideoDuration(model, duration) && matchVideoResolution(model, option),
+        ));
+        setParams({ duration, resolution: (common ?? preferred.defaults.resolution).toLowerCase() });
+      }
     }).catch((error: Error) => {
       if (!cancelled) setModelError(error.message);
     });
@@ -121,10 +131,21 @@ export function DatacenterFilmApp() {
               {modelError && <p role="alert">{modelError}</p>}
               <GenerationSettings
                 models={models}
-                settings={modelSettings}
-                onChange={(id, entry) => setModelSettings((current) => ({ ...current, [id]: entry }))}
+                params={params}
+                selectedIds={selectedModelIds}
+                onParamsChange={setParams}
+                onModelToggle={(id, selected) => setSelectedModelIds((current) => {
+                  const next = new Set(current);
+                  if (selected) next.add(id);
+                  else next.delete(id);
+                  return next;
+                })}
               />
-              {models.length > 0 && selectedModels.length === 0 && <p>Select a video model to generate takes.</p>}
+              {models.length > 0 && selectedModels.length === 0 && (
+                <p role="status">
+                  {compatibleModels.length > 0 ? "Select an available model to generate takes." : "Adjust the request settings to enable a model."}
+                </p>
+              )}
             </section>
 
             <section style={sectionStyle}>

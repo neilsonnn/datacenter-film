@@ -36,6 +36,8 @@ export function Carousel({
   const videoRef = useRef<HTMLVideoElement>(null);
   const rectRef = useRef<DOMRect | null>(null);
   const draggedRef = useRef(false);
+  const resumeAfterScrub = useRef<boolean | null>(null);
+  const pendingSeek = useRef<number | null>(null);
   const [hovering, setHovering] = useState(false);
   const [drag, setDrag] = useState<DragState | null>(null);
   const markSeen = useSeenGenerationsStore((s) => s.markSeen);
@@ -46,6 +48,26 @@ export function Carousel({
   const liveIn = drag ? Math.min(drag.startFrac, drag.currentFrac) * totalDuration : committedIn;
   const liveOut = drag ? Math.max(drag.startFrac, drag.currentFrac) * totalDuration : committedOut;
 
+  function scrub(video: HTMLVideoElement, time: number) {
+    if (resumeAfterScrub.current === null) {
+      resumeAfterScrub.current = !video.paused;
+      video.pause();
+    }
+    if (!Number.isFinite(video.duration) || video.duration <= 0 || !Number.isFinite(time)) return;
+
+    const target = Math.min(time, Math.max(0, video.duration - 0.001));
+    // Keep only the latest pointer position while the browser decodes the current seek.
+    pendingSeek.current = video.seeking ? target : null;
+    if (!video.seeking) video.currentTime = target;
+  }
+
+  function finishScrub(video: HTMLVideoElement) {
+    const resume = resumeAfterScrub.current;
+    resumeAfterScrub.current = null;
+    pendingSeek.current = null;
+    if (resume) void video.play().catch(() => {});
+  }
+
   useEffect(() => {
     if (!drag || !generation) return;
 
@@ -55,10 +77,12 @@ export function Carousel({
       const frac = clamp01((e.clientX - rect.left) / rect.width);
       setDrag((d) => (d ? { ...d, currentFrac: frac } : d));
       const video = videoRef.current;
-      if (video && totalDuration > 0) video.currentTime = frac * totalDuration;
+      if (video && totalDuration > 0) scrub(video, frac * totalDuration);
     }
 
     function onUp() {
+      const video = videoRef.current;
+      if (video && !video.matches(":hover")) finishScrub(video);
       setDrag((d) => {
         if (d && generation) {
           const a = d.startFrac * totalDuration;
@@ -84,7 +108,7 @@ export function Carousel({
   }, [drag !== null, generation, totalDuration]);
 
   function handleMouseDown(e: MouseEvent<HTMLVideoElement>) {
-    if (!generation) return;
+    if (!generation || e.button !== 0) return;
     e.preventDefault();
     const rect = e.currentTarget.getBoundingClientRect();
     rectRef.current = rect;
@@ -94,11 +118,10 @@ export function Carousel({
 
   function handleMouseMove(e: MouseEvent<HTMLVideoElement>) {
     if (drag) return; // handled by the window-level listener while dragging
-    const video = videoRef.current;
-    if (!video || !isFinite(video.duration)) return;
-    const rect = e.currentTarget.getBoundingClientRect();
+    const video = e.currentTarget;
+    const rect = video.getBoundingClientRect();
     const fraction = clamp01((e.clientX - rect.left) / rect.width);
-    video.currentTime = fraction * video.duration;
+    scrub(video, fraction * video.duration);
   }
 
   function handleClick() {
@@ -108,7 +131,9 @@ export function Carousel({
     }
     const video = videoRef.current;
     if (!video) return;
-    if (video.paused) video.play();
+    resumeAfterScrub.current = null;
+    pendingSeek.current = null;
+    if (video.paused) void video.play().catch(() => {});
     else video.pause();
   }
 
@@ -136,12 +161,22 @@ export function Carousel({
             loop
             playsInline
             muted={!hovering}
-            onMouseEnter={() => {
+            onMouseEnter={(e) => {
+              handleMouseMove(e);
               setHovering(true);
               setHoveredMedia({ kind: "video", src: `/films/${film}/${generation.videoFilename}`, nav });
               markSeen(generation.id);
             }}
-            onMouseLeave={() => setHovering(false)}
+            onMouseLeave={(e) => {
+              setHovering(false);
+              e.currentTarget.muted = true;
+              if (!drag) finishScrub(e.currentTarget);
+            }}
+            onSeeked={(e) => {
+              const time = pendingSeek.current;
+              pendingSeek.current = null;
+              if (time !== null) e.currentTarget.currentTime = time;
+            }}
             onMouseDown={handleMouseDown}
             onMouseMove={handleMouseMove}
             onClick={handleClick}

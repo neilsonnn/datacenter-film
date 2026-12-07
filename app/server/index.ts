@@ -34,6 +34,31 @@ function json(data: unknown, init?: ResponseInit): Response {
   return Response.json(data, init);
 }
 
+async function serveMedia(filePath: string, request: Request): Promise<Response> {
+  const file = Bun.file(filePath);
+  if (!(await file.exists())) return new Response("Not found", { status: 404 });
+
+  const headers = new Headers({ "Accept-Ranges": "bytes", "Content-Type": file.type });
+  const range = request.headers.get("Range");
+  const match = range?.match(/^bytes=(\d*)-(\d*)$/i);
+  if (!match || (!match[1] && !match[2]) || request.headers.has("If-Range")) {
+    return new Response(file, { headers });
+  }
+
+  const [, first, last] = match;
+  const size = file.size;
+  const start = first ? Number(first) : Math.max(0, size - Number(last));
+  const end = first && last ? Math.min(Number(last), size - 1) : size - 1;
+  if (start > end) {
+    headers.set("Content-Range", `bytes */${size}`);
+    return new Response(null, { status: 416, headers });
+  }
+
+  headers.set("Content-Range", `bytes ${start}-${end}/${size}`);
+  headers.set("Content-Length", String(end - start + 1));
+  return new Response(file.slice(start, end + 1), { status: 206, headers });
+}
+
 function buildFinalPrompt(prompts: PromptDef[], customText: string): string {
   const enabled = prompts.filter((p) => p.enabled).map((p) => p.text);
   const parts = [...enabled, customText].map((t) => t.trim()).filter(Boolean);
@@ -633,19 +658,11 @@ const server = Bun.serve({
     },
 
     "/films/:film/level/:filename": {
-      GET: async (req) => {
-        const file = Bun.file(path.join(getLevelDir(req.params.film), req.params.filename));
-        if (!(await file.exists())) return new Response("Not found", { status: 404 });
-        return new Response(file);
-      },
+      GET: (req) => serveMedia(path.join(getLevelDir(req.params.film), req.params.filename), req),
     },
 
     "/films/:film/:filename": {
-      GET: async (req) => {
-        const file = Bun.file(path.join(getFilmDir(req.params.film), req.params.filename));
-        if (!(await file.exists())) return new Response("Not found", { status: 404 });
-        return new Response(file);
-      },
+      GET: (req) => serveMedia(path.join(getFilmDir(req.params.film), req.params.filename), req),
     },
   },
 

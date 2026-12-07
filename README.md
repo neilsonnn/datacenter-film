@@ -24,6 +24,7 @@ bun run dev
 
 ## Editing
 
+- Move the pointer across a generated video to scrub through its frames
 - Click and drag left-to-right across a generated video to set its in and out points
 - Add trimmed clips to a single global timeline
 - Drop an audio file into the film's folder for soundtrack

@@ -1,5 +1,6 @@
 import { useEffect, useState, type CSSProperties } from "react";
-import type { FilmStateResponse, GenerationParams } from "@server/types";
+import type { FilmStateResponse, GenerationParams, VideoModelInfo } from "@server/types";
+import { matchVideoResolution, supportsVideoDuration } from "@server/videoSettings";
 import { api } from "./api";
 import { GenerationSettings } from "./components/GenerationSettings";
 import { PromptEditor } from "./components/PromptEditor";
@@ -25,12 +26,42 @@ export function DatacenterFilmApp() {
   const selectedFilm = useSelectedFilmStore((s) => s.film);
   const setSelectedFilm = useSelectedFilmStore((s) => s.setFilm);
   const [state, setState] = useState<FilmStateResponse | null>(null);
-  const [genParams, setGenParams] = useState<GenerationParams>({ duration: 6, resolution: "768P" });
+  const [models, setModels] = useState<VideoModelInfo[]>([]);
+  const [params, setParams] = useState<GenerationParams>({ duration: 6, resolution: "480p" });
+  const [selectedModelIds, setSelectedModelIds] = useState<ReadonlySet<string>>(new Set());
+  const [modelError, setModelError] = useState<string>();
+  const compatibleModels = models.flatMap((model) => {
+    const resolution = matchVideoResolution(model, params.resolution);
+    if (!resolution || !supportsVideoDuration(model, params.duration)) return [];
+    return [{ model: model.id, params: { duration: params.duration, resolution, seed: model.supportsSeed ? params.seed : undefined } }];
+  });
+  const selectedModels = compatibleModels.filter(({ model }) => selectedModelIds.has(model));
+  const modelNames = new Map(models.map(({ id, name }) => [id, name]));
   const sortedShots = state
     ? Object.values(state.shots)
         .filter((s) => !s.deletedAt)
         .sort((a, b) => a.filename.localeCompare(b.filename))
     : [];
+
+  useEffect(() => {
+    let cancelled = false;
+    api.getVideoModels().then(({ defaultModel, models }) => {
+      if (cancelled) return;
+      setModels(models);
+      setSelectedModelIds(new Set([defaultModel]));
+      const preferred = models.find(({ id }) => id === defaultModel);
+      if (preferred) {
+        const duration = preferred.defaults.duration;
+        const common = preferred.resolutions.find((option) => models.every((model) =>
+          supportsVideoDuration(model, duration) && matchVideoResolution(model, option),
+        ));
+        setParams({ duration, resolution: (common ?? preferred.defaults.resolution).toLowerCase() });
+      }
+    }).catch((error: Error) => {
+      if (!cancelled) setModelError(error.message);
+    });
+    return () => { cancelled = true; };
+  }, []);
 
   useEffect(() => {
     setShotOrder(sortedShots.map((s) => s.filename));
@@ -49,6 +80,7 @@ export function DatacenterFilmApp() {
   }, []);
 
   useEffect(() => {
+    setState(null);
     if (!selectedFilm) return;
     let cancelled = false;
     const tick = () => api.getState(selectedFilm).then((s) => !cancelled && setState(s));
@@ -96,7 +128,24 @@ export function DatacenterFilmApp() {
           >
             <section style={sectionStyle}>
               <h2>Video request settings</h2>
-              <GenerationSettings params={genParams} onChange={setGenParams} />
+              {modelError && <p role="alert">{modelError}</p>}
+              <GenerationSettings
+                models={models}
+                params={params}
+                selectedIds={selectedModelIds}
+                onParamsChange={setParams}
+                onModelToggle={(id, selected) => setSelectedModelIds((current) => {
+                  const next = new Set(current);
+                  if (selected) next.add(id);
+                  else next.delete(id);
+                  return next;
+                })}
+              />
+              {models.length > 0 && selectedModels.length === 0 && (
+                <p role="status">
+                  {compatibleModels.length > 0 ? "Select an available model to generate takes." : "Adjust the request settings to enable a model."}
+                </p>
+              )}
             </section>
 
             <section style={sectionStyle}>
@@ -120,16 +169,29 @@ export function DatacenterFilmApp() {
             )}
             {sortedShots.map((shot) => (
               <ShotCard
-                key={shot.filename}
+                key={`${selectedFilm}/${shot.filename}`}
                 film={selectedFilm}
                 shot={shot}
-                genParams={genParams}
+                modelCount={selectedModels.length}
+                modelNames={modelNames}
                 timeline={state.timeline}
                 aspectRatio={state.aspectRatio}
                 onUpdateShot={(filename, patch) => api.updateShot(selectedFilm, filename, patch).then(setState)}
-                onGenerate={async (filename, params: GenerationParams) => {
-                  await api.generate(selectedFilm, filename, params);
-                  setState(await api.getState(selectedFilm));
+                onGenerate={async (filename, takesPerModel, customText) => {
+                  const { generations } = await api.generate(selectedFilm, filename, { models: selectedModels, takesPerModel, customText });
+                  setState((current) => {
+                    if (useSelectedFilmStore.getState().film !== selectedFilm || !current?.shots[filename]) return current;
+                    const shot = current.shots[filename];
+                    const existing = new Set(shot.generations.map(({ id }) => id));
+                    return {
+                      ...current,
+                      shots: {
+                        ...current.shots,
+                        [filename]: { ...shot, generations: [...shot.generations, ...generations.filter(({ id }) => !existing.has(id))] },
+                      },
+                    };
+                  });
+                  return generations[0].id;
                 }}
                 onDeleteGeneration={(filename, generationId) =>
                   api.deleteGeneration(selectedFilm, filename, generationId).then(setState)

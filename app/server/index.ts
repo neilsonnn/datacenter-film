@@ -10,21 +10,22 @@ import {
   mutateFilmState,
   repoRoot,
 } from "./state";
-import { checkStatus, downloadVideo, fetchResult, MODEL, submitGeneration, uploadImage } from "./fal";
+import { downloadVideo, uploadImage } from "./fal";
+import { batchRequestError, createShotGenerations, enqueueShotGenerations, pollShotGeneration } from "./shotGenerations";
+import { defaultVideoModel, videoModelCatalog } from "./videoModels";
 import { exportFilm } from "./export";
 import { extractLastFrame } from "./frameExtract";
 import { getLevelDir, getMergedLevelState, mutateLevelState } from "./levelState";
 import type {
   AspectRatio,
   Facing,
-  Generation,
   GenerationParams,
   ImageRef,
   LevelAction,
   LevelEdge,
   LevelNode,
   PromptDef,
-  ShotState,
+  ShotGenerationRequest,
 } from "./types";
 
 const PORT = Number(process.env.PORT) || 8787;
@@ -33,9 +34,34 @@ function json(data: unknown, init?: ResponseInit): Response {
   return Response.json(data, init);
 }
 
-function buildFinalPrompt(prompts: PromptDef[], shot: ShotState): string {
+async function serveMedia(filePath: string, request: Request): Promise<Response> {
+  const file = Bun.file(filePath);
+  if (!(await file.exists())) return new Response("Not found", { status: 404 });
+
+  const headers = new Headers({ "Accept-Ranges": "bytes", "Content-Type": file.type });
+  const range = request.headers.get("Range");
+  const match = range?.match(/^bytes=(\d*)-(\d*)$/i);
+  if (!match || (!match[1] && !match[2]) || request.headers.has("If-Range")) {
+    return new Response(file, { headers });
+  }
+
+  const [, first, last] = match;
+  const size = file.size;
+  const start = first ? Number(first) : Math.max(0, size - Number(last));
+  const end = first && last ? Math.min(Number(last), size - 1) : size - 1;
+  if (start > end) {
+    headers.set("Content-Range", `bytes */${size}`);
+    return new Response(null, { status: 416, headers });
+  }
+
+  headers.set("Content-Range", `bytes ${start}-${end}/${size}`);
+  headers.set("Content-Length", String(end - start + 1));
+  return new Response(file.slice(start, end + 1), { status: 206, headers });
+}
+
+function buildFinalPrompt(prompts: PromptDef[], customText: string): string {
   const enabled = prompts.filter((p) => p.enabled).map((p) => p.text);
-  const parts = [...enabled, shot.customText].map((t) => t.trim()).filter(Boolean);
+  const parts = [...enabled, customText].map((t) => t.trim()).filter(Boolean);
   return parts.join("\n\n");
 }
 
@@ -93,6 +119,8 @@ const server = Bun.serve({
   port: PORT,
   idleTimeout: 0,
   routes: {
+    "/api/video-models": { GET: () => json(videoModelCatalog) },
+
     "/api/films": {
       GET: async () => json({ films: await listFilms(filmsDir()) }),
       POST: async (req) => {
@@ -226,57 +254,36 @@ const server = Bun.serve({
     "/api/films/:film/shots/:filename/generate": {
       POST: async (req) => {
         const { film, filename } = req.params;
-        const body = (await req.json()) as Partial<GenerationParams>;
-        const params: GenerationParams = {
-          duration: body.duration ?? 6,
-          resolution: body.resolution ?? "768P",
-          seed: body.seed,
-        };
+        const body = (await req.json().catch(() => null)) as (Partial<GenerationParams> & Partial<ShotGenerationRequest>) | null;
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return json({ error: "Invalid video generation request" }, { status: 400 });
+        }
+        const isBatch = "models" in body;
+        if (isBatch) {
+          const error = batchRequestError(body);
+          if (error) return json({ error }, { status: 400 });
+        }
+        if (!process.env.FAL_KEY) return json({ error: "Set FAL_KEY in app/.env to generate video" }, { status: 503 });
 
         const state = await getMergedFilmState(film);
         const shot = state.shots[filename];
-        if (!shot) return json({ error: "shot not found" }, { status: 404 });
+        if (!shot || shot.deletedAt) return json({ error: "shot not found" }, { status: 404 });
 
-        const finalPrompt = buildFinalPrompt(state.prompts, shot);
-        const generation: Generation = {
-          id: nanoid(8),
-          status: "queued",
-          finalPrompt,
-          params,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        };
-        shot.generations.push(generation);
-        await mutateFilmState(film, (s) => {
-          s.shots[filename] = shot;
-        });
+        const defaultModel = defaultVideoModel.info;
+        const requests = body.models ?? [{
+          model: defaultModel.id,
+          params: {
+            duration: body.duration ?? defaultModel.defaults.duration,
+            resolution: body.resolution ?? defaultModel.defaults.resolution,
+            seed: body.seed,
+          },
+        }];
+        const finalPrompt = buildFinalPrompt(state.prompts, isBatch ? body.customText ?? shot.customText : shot.customText);
+        if (!finalPrompt) return json({ error: "Add a prompt before generating video" }, { status: 400 });
 
-        (async () => {
-          try {
-            const imageUrl = await uploadImage(path.join(getFilmDir(film), filename));
-            const requestId = await submitGeneration(finalPrompt, imageUrl, params);
-            await mutateFilmState(film, (s) => {
-              const g = s.shots[filename]?.generations.find((gen) => gen.id === generation.id);
-              if (g) {
-                g.status = "in_progress";
-                g.requestId = requestId;
-                g.updatedAt = new Date().toISOString();
-              }
-            });
-          } catch (err) {
-            console.error(`generate failed for ${film}/${filename}:`, err);
-            await mutateFilmState(film, (s) => {
-              const g = s.shots[filename]?.generations.find((gen) => gen.id === generation.id);
-              if (g) {
-                g.status = "error";
-                g.error = err instanceof Error ? err.message : String(err);
-                g.updatedAt = new Date().toISOString();
-              }
-            });
-          }
-        })();
-
-        return json(generation, { status: 202 });
+        const generations = createShotGenerations(requests, isBatch ? body.takesPerModel! : 1, finalPrompt);
+        await enqueueShotGenerations(film, filename, generations);
+        return json(isBatch ? { generations } : generations[0], { status: 202 });
       },
     },
 
@@ -294,20 +301,24 @@ const server = Bun.serve({
       },
       DELETE: async (req) => {
         const { film, filename, generationId } = req.params;
-        const state = await getMergedFilmState(film);
-        const gen = state.shots[filename]?.generations.find((g) => g.id === generationId);
-        if (gen?.videoFilename) {
-          await unlink(path.join(getFilmDir(film), gen.videoFilename)).catch(() => {});
-        }
-        if (gen) {
-          const stem = path.parse(filename).name;
-          await unlink(path.join(getFilmDir(film), `.${stem}.${gen.id}.json`)).catch(() => {});
-        }
+        const stem = path.parse(filename).name;
+        let videoFilename: string | undefined;
         const newState = await mutateFilmState(film, (s) => {
           const shot = s.shots[filename];
-          if (shot) shot.generations = shot.generations.filter((g) => g.id !== generationId);
+          const gen = shot?.generations.find((g) => g.id === generationId);
+          if (gen) {
+            videoFilename = gen.videoFilename ?? `.${stem}.${gen.id}.mp4`;
+            shot.generations = shot.generations.filter((g) => g.id !== generationId);
+          }
           s.timeline = s.timeline.filter((c) => c.generationId !== generationId);
         });
+        if (videoFilename) {
+          const dir = getFilmDir(film);
+          await Promise.allSettled([
+            unlink(path.join(dir, videoFilename)),
+            unlink(path.join(dir, `.${stem}.${generationId}.json`)),
+          ]);
+        }
         return json(newState);
       },
     },
@@ -620,7 +631,7 @@ const server = Bun.serve({
         (async () => {
           try {
             const imageUrl = await uploadImage(imagePath(film, sourceImage));
-            const requestId = await submitGeneration(finalPrompt, imageUrl, params);
+            const requestId = await defaultVideoModel.submit(finalPrompt, imageUrl, params);
             await mutateLevelState(film, (s) => {
               const e = s.edges.find((x) => x.id === edge.id);
               if (e) {
@@ -647,19 +658,11 @@ const server = Bun.serve({
     },
 
     "/films/:film/level/:filename": {
-      GET: async (req) => {
-        const file = Bun.file(path.join(getLevelDir(req.params.film), req.params.filename));
-        if (!(await file.exists())) return new Response("Not found", { status: 404 });
-        return new Response(file);
-      },
+      GET: (req) => serveMedia(path.join(getLevelDir(req.params.film), req.params.filename), req),
     },
 
     "/films/:film/:filename": {
-      GET: async (req) => {
-        const file = Bun.file(path.join(getFilmDir(req.params.film), req.params.filename));
-        if (!(await file.exists())) return new Response("Not found", { status: 404 });
-        return new Response(file);
-      },
+      GET: (req) => serveMedia(path.join(getFilmDir(req.params.film), req.params.filename), req),
     },
   },
 
@@ -676,73 +679,28 @@ async function pollGenerations(): Promise<void> {
   for (const film of films) {
     const state = await getMergedFilmState(film);
     for (const shot of Object.values(state.shots)) {
-      for (const generation of shot.generations) {
-        if (generation.status !== "queued" && generation.status !== "in_progress") continue;
-        if (!generation.requestId) continue;
-        try {
-          const falStatus = await checkStatus(generation.requestId);
-          if (falStatus === "IN_QUEUE") continue;
-          if (falStatus === "IN_PROGRESS") {
-            if (generation.status !== "in_progress") {
-              await mutateFilmState(film, (s) => {
-                const g = s.shots[shot.filename]?.generations.find((gen) => gen.id === generation.id);
-                if (g) {
-                  g.status = "in_progress";
-                  g.updatedAt = new Date().toISOString();
-                }
-              });
-            }
-            continue;
-          }
-          if (falStatus === "COMPLETED") {
-            const { videoUrl } = await fetchResult(generation.requestId);
-            const bytes = await downloadVideo(videoUrl);
-            const stem = path.parse(shot.filename).name;
-            const videoFilename = `.${stem}.${generation.id}.mp4`;
-            await Bun.write(path.join(getFilmDir(film), videoFilename), bytes);
-
-            const metadata = {
-              id: generation.id,
-              requestId: generation.requestId,
-              model: MODEL,
-              sourceImage: shot.filename,
-              finalPrompt: generation.finalPrompt,
-              params: generation.params,
-              createdAt: generation.createdAt,
-              completedAt: new Date().toISOString(),
-            };
-            await Bun.write(
-              path.join(getFilmDir(film), `.${stem}.${generation.id}.json`),
-              JSON.stringify(metadata, null, 2),
-            );
-
-            await mutateFilmState(film, (s) => {
-              const g = s.shots[shot.filename]?.generations.find((gen) => gen.id === generation.id);
-              if (g) {
-                g.status = "completed";
-                g.videoFilename = videoFilename;
-                g.updatedAt = new Date().toISOString();
-              }
-            });
-          }
-        } catch (err) {
-          console.error(`poll failed for ${film}/${shot.filename} generation ${generation.id}:`, err);
-          await mutateFilmState(film, (s) => {
-            const g = s.shots[shot.filename]?.generations.find((gen) => gen.id === generation.id);
-            if (g) {
-              g.status = "error";
-              g.error = err instanceof Error ? err.message : String(err);
-              g.updatedAt = new Date().toISOString();
-            }
-          });
-        }
+      const pending = shot.generations.filter(({ status }) => status === "queued" || status === "in_progress");
+      const results = await Promise.allSettled(pending.map((generation) =>
+        pollShotGeneration(film, shot.filename, generation),
+      ));
+      for (const result of results) {
+        if (result.status === "rejected") console.error("Could not save video polling state:", result.reason);
       }
     }
   }
 }
 
-setInterval(() => {
-  pollGenerations().catch((err) => console.error("poll loop error", err));
+let pollingShots = false;
+setInterval(async () => {
+  if (pollingShots) return;
+  pollingShots = true;
+  try {
+    await pollGenerations();
+  } catch (error) {
+    console.error("poll loop error", error);
+  } finally {
+    pollingShots = false;
+  }
 }, 3000);
 
 // Background poll loop for world-builder: advances queued/in_progress level edges,
@@ -756,7 +714,7 @@ async function pollLevelGenerations(): Promise<void> {
       if (edge.status !== "queued" && edge.status !== "in_progress") continue;
       if (!edge.requestId) continue;
       try {
-        const falStatus = await checkStatus(edge.requestId);
+        const falStatus = await defaultVideoModel.checkStatus(edge.requestId);
         if (falStatus === "IN_QUEUE") continue;
         if (falStatus === "IN_PROGRESS") {
           if (edge.status !== "in_progress") {
@@ -771,7 +729,7 @@ async function pollLevelGenerations(): Promise<void> {
           continue;
         }
         if (falStatus === "COMPLETED") {
-          const { videoUrl } = await fetchResult(edge.requestId);
+          const { videoUrl } = await defaultVideoModel.fetchResult(edge.requestId);
           const bytes = await downloadVideo(videoUrl);
           const levelDirPath = getLevelDir(film);
           const videoFilename = `.${edge.id}.mp4`;
